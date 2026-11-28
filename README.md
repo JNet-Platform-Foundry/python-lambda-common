@@ -92,7 +92,7 @@ def proxy_handler(event, context):
 
 An HS256 token is verified the same way on `Authorization: Bearer` and on `X-Webhook-Token` (`http/jwt_keyring.py`):
 
-- **No `kid` header** (legacy): verified against `jwt_secret`, exactly as before, and logged as `auth_type=legacy_jwt organization=… username=…` so the callers still on it can be found.
+- **No `kid` header** (legacy): verified against `jwt_secret` (or `$JWT_SECRET`), exactly as before, and logged as `auth_type=legacy_jwt organization=… username=…` so the callers still on it can be found. With neither set, a legacy token is a **503** and an error log naming `JWT_SECRET_SOURCES`; PyJWT is never handed an empty key.
 - **A `kid` header**: verified against that key from the Secrets Manager key ring, must carry `exp` and `jti`, and is refused if its `jti` is revoked. Logged as `auth_type=jwt_v2 kid=… organization=…`. Both kinds give the same identity.
 
 | Env                      | Meaning                                                                                                                                                                                                              | Unset                                             |
