@@ -195,6 +195,48 @@ class TestLegacy:
         assert run(_v2()).status == 503
         assert run(_legacy()).organization == "TestOrg"
 
+    ## JNET-3015: the secret comes from the environment (JWT_SECRET_SOURCES, hydrated at cold
+    ## start), never from source. Without one, a legacy token fails closed: a 503 and an error
+    ## log, never PyJWT handed an empty key (a TypeError, i.e. a 500).
+    @pytest.fixture
+    def no_legacy_secret(self, monkeypatch):
+        configure(jwt_secret=None)
+        monkeypatch.delenv("JWT_SECRET", raising=False)
+
+    @pytest.mark.parametrize("unset", [None, ""])
+    def test_unset_secret_is_a_503(self, run, monkeypatch, no_legacy_secret, unset):
+        configure(jwt_secret=unset)
+        decode = MagicMock(side_effect=AssertionError("PyJWT must not see an empty key"))
+        monkeypatch.setattr(keyring.jwt, "decode", decode)
+        result = run(_legacy())
+        assert (result.status, result.message) == (503, "Unable to verify token")
+        decode.assert_not_called()
+
+    def test_unset_secret_logs_an_error_naming_jwt_secret_sources(self, run, monkeypatch, no_legacy_secret):
+        errors = []
+        monkeypatch.setattr(keyring.logger, "error", lambda msg, *a, **kw: errors.append(msg))
+        assert run(_legacy()).status == 503
+        assert len(errors) == 1 and "JWT_SECRET_SOURCES" in errors[0]
+
+    def test_secret_from_the_environment_is_used(self, run, monkeypatch, no_legacy_secret):
+        monkeypatch.setenv("JWT_SECRET", LEGACY_SECRET)
+        assert run(_legacy()).organization == "TestOrg"
+
+    def test_turned_off_still_wins_over_unset_secret(self, run, monkeypatch, no_legacy_secret):
+        monkeypatch.setenv("JWT_LEGACY_ACCEPTED", "false")
+        assert run(_legacy()).status == 401
+
+    def test_unset_secret_does_not_affect_kid_tokens(self, aws, run, no_legacy_secret):
+        _serve_ring(aws[0])
+        assert run(_v2()).organization == "TestOrg"
+
+    def test_unset_secret_does_not_affect_cognito_tokens(self, monkeypatch, no_legacy_secret):
+        monkeypatch.setattr(middlewares, "_decode_cognito_token", lambda token, header: {
+            "custom:organization": "TestOrg", "sub": "s", "cognito:username": "u", "token_use": "id"})
+        header = _b64url(json.dumps({"alg": "RS256", "kid": KID}).encode())
+        status, ctx = _bearer_only(f"{header}.{_b64url(b'{}')}.c2ln")
+        assert status == 200 and ctx.organization == "TestOrg"
+
     def test_unaffected_by_the_revocation_list(self, aws, run, monkeypatch):
         ## A legacy token has no jti and the list is never read for it.
         monkeypatch.setenv("JWT_REVOKED_PARAM", REVOKED_PARAM)

@@ -6,7 +6,7 @@ service configures, which is the same in every stage and cannot be revoked. Cust
 all be re-issued at once, so this module accepts two kinds of HS256 token side by side:
 
 - **Legacy** (no `kid` in the header): verified against the configured `jwt_secret` exactly
-  as before, and logged as `auth_type=legacy_jwt organization=<org> username=<username>` so
+  as before (with none configured, a legacy token is a 503: JNET-3015), and logged as `auth_type=legacy_jwt organization=<org> username=<username>` so
   the callers still on it can be found and migrated (JNET-3015). `JWT_LEGACY_ACCEPTED=false`
   turns them off -- that env var is the whole cutover.
 - **Key ring** (`kid` in the header): verified against that key from the Secrets Manager
@@ -203,6 +203,14 @@ def _decode_keyring_token(token: str, kid) -> dict:
 def _decode_legacy_token(token: str, legacy_secret) -> dict:
     if not legacy_accepted():
         raise UnauthorizedError("Token is no longer accepted; request a new one.")
+    if not legacy_secret:
+        ## No secret configured (JNET-3015): `jwt_secret` unset and no JWT_SECRET in the
+        ## environment, typically because JWT_SECRET_SOURCES is missing or was not hydrated.
+        ## There is nothing to verify against, so refuse, loudly, rather than hand PyJWT an
+        ## empty key (which it rejects with a TypeError, i.e. a 500).
+        logger.error("Legacy JWT secret is not configured; refusing a legacy HS256 token. "
+                     "Set JWT_SECRET_SOURCES=ssm:/platform/legacy_jwt_secret on this function.")
+        raise ServiceError(503, "Unable to verify token")
     payload = jwt.decode(token, legacy_secret, algorithms=["HS256"])
     logger.info(
         f"auth_type=legacy_jwt organization={payload.get('organization')} "
