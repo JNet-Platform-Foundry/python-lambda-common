@@ -5,7 +5,7 @@ A handler module wires the chain once, in this order:
     app = APIGatewayRestResolver(cors=get_cors_config())
     app.use(middlewares=[
         print_request_info,                    # outermost: sees every request
-        api_error_handler_for("orders.api"),   # turns exceptions into 400/500 + an error event
+        api_error_handler_for("orders.api"),   # turns exceptions into 4xx/500 + an error event
         inject_organization_user_context,      # who is calling
         inject_orders_services,                # inject_services({...}): DI + telemetry
         response_data,                         # innermost: sees the route's result
@@ -21,9 +21,10 @@ resolution (a bad token becomes a 401, not a crash) and everything inside it.
 import base64
 import inspect
 import json
+import re
 import time
-import traceback
 import urllib.request
+import uuid
 from typing import Any, Callable, Dict, Mapping, Optional
 
 import jwt
@@ -164,11 +165,44 @@ def response_data(app: APIGatewayRestResolver, next_middleware: NextMiddleware) 
 ## reaches the trail. Services should name theirs with `api_error_handler_for()`.
 DEFAULT_API_ERROR_SOURCE = "workflow.api_error"
 
+## What a caller is told when a write collides with existing data. Fixed text: str() of an
+## IntegrityError is the SQL statement, its parameters and the constraint name (JNET-3127).
+CONFLICT_MESSAGE = "The request conflicts with existing data."
+
+## A KeyError out of a route is almost always a missing request field (`body["x"]`), so it
+## stays a 400. Only a key that looks like a field name is echoed back; anything else could
+## be a value, and values are never returned.
+_FIELD_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,64}$")
+
+
+def new_correlation_id(lambda_context=None) -> str:
+    """The id that ties a generic error response to its full log entry: the Lambda request
+    id when there is one, otherwise a fresh uuid4."""
+    request_id = getattr(lambda_context, "aws_request_id", None)
+    return request_id if isinstance(request_id, str) and request_id else str(uuid.uuid4())
+
+
+def internal_error_message(correlation_id: str) -> str:
+    return f"An unexpected error occurred. Reference: {correlation_id}"
+
+
+def missing_field_message(e: KeyError) -> str:
+    key = e.args[0] if e.args else None
+    if isinstance(key, str) and _FIELD_NAME.match(key):
+        return f"Missing or invalid field: {key}"
+    return "Missing or invalid field."
+
 
 def _handle_exception(e: Exception, detail_type: str, app: APIGatewayRestResolver,
-                      event_source_name: str = DEFAULT_API_ERROR_SOURCE):
-    """Log the exception, and put it on the platform event trail."""
-    traceback.print_exc()
+                      event_source_name: str = DEFAULT_API_ERROR_SOURCE) -> str:
+    """Log the exception, put a reference to it on the platform event trail, and return the
+    correlation id that ties the two together.
+
+    The full exception, traceback included, goes to the log only. The event carries the
+    exception's class and the correlation id, never its text: str() of a SQLAlchemy error is
+    the statement and its parameters, and the trail is indexed for the board (JNET-3127).
+    """
+    correlation_id = new_correlation_id(getattr(app, "lambda_context", None))
 
     path = getattr(app.current_event, "path", "UnknownSource")
     ## The route function is the most useful "where": the first frame that is not this
@@ -180,13 +214,20 @@ def _handle_exception(e: Exception, detail_type: str, app: APIGatewayRestResolve
         None,
     )
     location = frame.function if frame else "unknown"
-    error_message = f"{type(e).__name__}: {str(e)}"
 
-    print(f"[{path}:{location}] {error_message}")
-    _publish_error_event(app, detail_type, event_source_name, path, location, error_message)
+    logger.exception(
+        "API request failed",
+        path=path,
+        location=location,
+        error_type=type(e).__name__,
+        correlation_id=correlation_id,
+    )
+    _publish_error_event(app, detail_type, event_source_name, path, location,
+                         type(e).__name__, correlation_id)
+    return correlation_id
 
 
-def _publish_error_event(app, detail_type, source, path, location, error_message):
+def _publish_error_event(app, detail_type, source, path, location, error_type, correlation_id):
     """Put the failure on the platform event trail, not only in the log.
 
     The bus is reached through `app.context['services']`, which is where the DI middleware
@@ -208,15 +249,17 @@ def _publish_error_event(app, detail_type, source, path, location, error_message
         bus.publish(
             source=source,
             detail_type=detail_type,
-            payload={"location": location, "path": path, "error": error_message},
+            payload={"location": location, "path": path, "error": error_type,
+                     "correlation_id": correlation_id},
         )
     except Exception as publish_error:  # noqa: BLE001 - never mask the original failure
         print(f"[EventTrail] failed to publish '{detail_type}': {publish_error}")
 
 
 def api_error_handler(app: APIGatewayRestResolver, next_middleware: NextMiddleware) -> Response:
-    """Turn exceptions into HTTP errors: deliberate ServiceErrors pass through, bad input is a
-    400, anything else a 500. Each failure is also published as an event."""
+    """Turn exceptions into HTTP errors: deliberate ServiceErrors pass through, a data
+    conflict is a 409, bad input a 400, anything else a 500 whose body carries a reference,
+    not the exception text. Each failure is also published as an event."""
     return _run_with_error_handling(app, next_middleware, DEFAULT_API_ERROR_SOURCE)
 
 
@@ -243,13 +286,30 @@ def _run_with_error_handling(app, next_middleware, event_source_name):
         _handle_exception(e, type(e).__name__, app, event_source_name)
         raise
 
-    except (ValueError, TypeError, KeyError, AttributeError, IntegrityError) as e:
+    except IntegrityError as e:
+        ## A unique or foreign-key violation is the caller's conflict, not our crash. Its
+        ## text is the SQL, so the caller gets a fixed message instead (JNET-3127).
+        _handle_exception(e, "ConflictError", app, event_source_name)
+        raise ServiceError(409, CONFLICT_MESSAGE) from e
+
+    except ValueError as e:
+        ## Services raise ValueError on purpose, with a message written for the user; the
+        ## portals show it as a toast. It is returned as-is.
         _handle_exception(e, "BadRequestError", app, event_source_name)
         raise BadRequestError(str(e)) from e
 
+    except KeyError as e:
+        ## Almost always a missing request field. Its key is echoed only when it looks like
+        ## a field name (see missing_field_message).
+        _handle_exception(e, "BadRequestError", app, event_source_name)
+        raise BadRequestError(missing_field_message(e)) from e
+
     except Exception as e:
-        _handle_exception(e, "Error", app, event_source_name)
-        raise InternalServerError(str(e)) from e
+        ## TypeError, AttributeError, SQLAlchemyError and the rest are bugs or infrastructure
+        ## failures. Their text is not for the caller; the correlation id finds the full entry
+        ## in the log.
+        correlation_id = _handle_exception(e, "Error", app, event_source_name)
+        raise InternalServerError(internal_error_message(correlation_id)) from e
 
 
 # ---------------------------------------------------------------------------------------------

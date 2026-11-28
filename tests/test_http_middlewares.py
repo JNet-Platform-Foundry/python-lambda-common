@@ -152,7 +152,9 @@ def test_bad_input_is_a_400_and_is_published_under_the_named_source():
     assert published["source"] == "things.api"
     assert published["detail_type"] == "BadRequestError"
     assert published["payload"]["location"] == "route"
-    assert published["payload"]["error"] == "ValueError: bad id"
+    assert published["payload"]["error"] == "ValueError"
+    assert published["payload"]["correlation_id"] == "req-1"
+    assert body_of(response)["message"] == "bad id"
 
 
 def test_anything_else_is_a_500():
