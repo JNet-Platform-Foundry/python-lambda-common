@@ -492,8 +492,8 @@ class TestLogging:
         assert run(_v2()).status == 503
         out, err = capsys.readouterr()
         assert logged and leaked not in "\n".join(logged) + out + err
-        ## The error handler prints the 503's traceback; the parse error is not chained onto it.
-        assert "ServiceError" in err and "JSONDecodeError" not in err
+        ## The error handler logs the 503's traceback; the parse error is not chained onto it.
+        assert "ServiceError" in out and "JSONDecodeError" not in out + err
 
     def test_a_rejected_token_is_not_logged(self, aws, run, logged, capsys):
         _serve_ring(aws[0])
